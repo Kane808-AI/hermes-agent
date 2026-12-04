@@ -479,7 +479,7 @@ def _workdir_row_model_config(session: dict) -> tuple[str, dict]:
     return row_model, with_session_yolo(model_config, session.get("session_key") or "")
 
 
-def _ensure_session_db_row(session: dict) -> bool:
+def _ensure_session_db_row(session: dict, *, metadata_attempt=None) -> bool:
     """Idempotently persist the session's DB row on first real activity (prompt.submit), so abandoned drafts never
     leave an empty "Untitled" session. INSERT OR IGNORE: re-calls and the AIAgent's lazy create are no-ops. Returns
     False only when the store is unavailable (no openable state.db) — prompt.submit fails the send loudly instead of
@@ -506,8 +506,12 @@ def _ensure_session_db_row(session: dict) -> bool:
             # deliberately absent) — that keeps the pinned best-effort contract and stays True. See #98924.
             return _db_error is None
         row_model, model_config = _workdir_row_model_config(session)
+        create_row = db.create_session
+        if metadata_attempt is not None:
+            from tui_gateway.session_metadata_artifact import producer_row_writer
+            create_row = producer_row_writer(db, metadata_attempt)
         try:
-            db.create_session(
+            create_row(
                 key, source=_session_source(session), model=row_model, model_config=model_config or None,
                 parent_session_id=session.get("parent_session_id") or None, cwd=_persisted_session_cwd(session),
                 # The login this session was opened under, in the same ``<provider>:<id>`` form the agent is

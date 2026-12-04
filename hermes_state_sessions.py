@@ -362,8 +362,8 @@ class SessionSessionsMixin:
         chat_id: str | None = None, chat_type: str | None = None, thread_id: str | None = None,
         parent_session_id: str | None = None, cwd: str | None = None, profile_name: Optional[str] = None,
         git_repo_root: str | None = None, origin_json: str | None = None, display_name: str | None = None,
-        transport_profile: Optional[str] = None,
-    ) -> None:
+        transport_profile: Optional[str] = None, _metadata_request=None,
+    ):
         """Upsert a session row, never overwriting what an earlier writer set (the gateway creates a
         bare row before create_session carries the real model/prompt) — the one exception is the
         token-accounting guard's placeholder ``source='unknown'``, which a later writer's real surface
@@ -453,8 +453,24 @@ class SessionSessionsMixin:
                 self._delete_unreferenced_system_prompts(conn)
             if parent_session_id:
                 self._inherit_parent_session_metadata(conn, session_id)
+            if _metadata_request is not None:
+                try:
+                    from hermes_state_session_metadata import CaptureRequest, capture_metadata
+                    if (type(_metadata_request) is not CaptureRequest
+                            or _metadata_request.store != str(self.db_path)
+                            or _metadata_request.identity != self._db_file_identity):
+                        return None
+                    return capture_metadata(conn, _metadata_request)
+                except (ValueError, TypeError, RuntimeError, OverflowError, KeyError, AttributeError):
+                    # Only export shape/validation failures are unavailable. SQLite/OS errors and
+                    # cancellation retain _execute_write's native rollback/error path.
+                    return None
         # Transcript-critical: a failed row creation aborts the turn.
-        self._execute_write(_do, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
+        return self._execute_write(_do, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
+
+    def _create_session_with_metadata(self, session_id: str, source: str, *, metadata_request, **kwargs):
+        """Private opt-in acknowledgement; only returned after the owner's existing commit succeeds."""
+        return self._insert_session_row(session_id, source, _metadata_request=metadata_request, **kwargs)
 
     def create_session(self, session_id: str, source: str, **kwargs) -> str:
         """Create (upsert) a session record. Returns the session_id."""
