@@ -11,7 +11,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from hermes_state_session_metadata import capture_metadata
+from hermes_state_session_metadata import _EXISTS, capture_metadata, prepare_metadata
 from tui_gateway.session_metadata_artifact import claim
 from tui_gateway.session_metadata_artifact_reader import ArtifactReceiver
 
@@ -45,6 +45,9 @@ def case(root, schema, export, journal):
     conn.execute("INSERT INTO schema_version VALUES(31)")
     conn.execute("INSERT INTO state_meta VALUES('db_file_generation',?)", ("a" * 32,))
     conn.execute("PRAGMA application_id=12345")
+    conn.executemany("INSERT INTO sessions(id,source,profile_name,cwd,started_at) VALUES(?,'desktop',?,?,0)",
+                     [(f"20261203_110000_{i:06x}", "PRIVATE_FOREIGN_PROFILE", b"PRIVATE_FOREIGN_CWD")
+                      for i in range(25)])
     conn.commit()
     info = store.stat()
     raw = {"request_id": "c" * 32, "generation": 1, "store": str(store), "workspace": str(workspace),
@@ -60,15 +63,14 @@ def case(root, schema, export, journal):
     captured, selected = None, False
     with claim(receiver) if export else nullcontext(None) as attempt:
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute("INSERT INTO sessions(id,source,profile_name,cwd,started_at,system_prompt) "
-                     "VALUES('20261203_120000_abcdef','desktop','default',?,0,'PRIVATE_WAL_CANARY')",
-                     (str(workspace),))
         blocked = writer(store, "WAL" if journal == "DELETE" else "DELETE")
         assert blocked.returncode != 0, "cooperating writer entered the owner's active write transaction"
         if export:
             assert attempt is not None
             prepare_conflict = []
             def authorizer(action, first, second, database, trigger):
+                if action == sqlite3.SQLITE_READ and first == "sessions":
+                    assert second == "id", "export read a persisted scope/content value"
                 if action == sqlite3.SQLITE_READ and first == "sqlite_master" and not prepare_conflict:
                     attempt_writer = writer(store, "WAL" if journal == "DELETE" else "DELETE")
                     prepare_conflict.append(attempt_writer.returncode != 0)
@@ -79,9 +81,29 @@ def case(root, schema, export, journal):
                 raise AssertionError("export opened another SQLite connection")
             sqlite3.connect = forbidden
             try:
-                captured = capture_metadata(conn, attempt.capture_request())
-                assert captured is not None
+                changes = conn.total_changes
+                plan = conn.execute("EXPLAIN QUERY PLAN " + _EXISTS, ("20261203_120000_abcdef",)).fetchall()
+                assert len(plan) == 1 and "SEARCH" in plan[0][3] and "COVERING INDEX" in plan[0][3], plan
+                prepared = prepare_metadata(conn, attempt.capture_request(), "20261203_120000_abcdef",
+                                            "desktop", "default", str(workspace), str(store),
+                                            (info.st_dev, info.st_ino))
+                assert prepared is not None
+                assert conn.total_changes == changes and conn.in_transaction
                 assert prepare_conflict == [True], "writer entered metadata schema-preparation window"
+            finally:
+                sqlite3.connect = original_connect
+                conn.set_authorizer(None)
+        conn.execute("INSERT INTO sessions(id,source,profile_name,cwd,started_at,system_prompt) "
+                     "VALUES('20261203_120000_abcdef','desktop','default',?,0,'PRIVATE_WAL_CANARY')",
+                     (str(workspace),))
+        if export:
+            conn.set_authorizer(authorizer)
+            sqlite3.connect = forbidden
+            try:
+                changes = conn.total_changes
+                captured = capture_metadata(conn, prepared)
+                assert captured is not None
+                assert conn.total_changes == changes and conn.in_transaction
             finally:
                 sqlite3.connect = original_connect
                 conn.set_authorizer(None)

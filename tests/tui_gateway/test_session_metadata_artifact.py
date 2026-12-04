@@ -70,6 +70,82 @@ def test_post_commit_receipt_unlocks_exact_artifact_only(tmp_path, monkeypatch):
 
 
 @pytest.mark.platforms("macos")
+@pytest.mark.parametrize("existing_temp", [False, True])
+def test_temp_session_write_cannot_acknowledge_a_row_absent_from_durable_store(tmp_path, monkeypatch, existing_temp):
+    import sqlite3
+    from tui_gateway.session_metadata_artifact import claim, producer_row_writer
+    from tui_gateway.session_metadata_artifact_reader import ArtifactReceiver
+
+    db, raw, folder = fixture_context(tmp_path, monkeypatch)
+    try:
+        for table in ("system_prompts", "sessions"):
+            sql = db._conn.execute("SELECT sql FROM main.sqlite_schema WHERE name=?", (table,)).fetchone()[0]
+            db._conn.execute(sql.replace("CREATE TABLE ", "CREATE TEMP TABLE ", 1))
+        if existing_temp:
+            db._conn.execute("INSERT INTO temp.sessions(id,source,profile_name,cwd,started_at) "
+                             "VALUES(?,'desktop','foreign','/PRIVATE_FOREIGN_CWD',0)", (ID,))
+            db._conn.commit()
+        receiver = ArtifactReceiver(raw, clock=lambda: 100_000, monotonic=lambda: 10)
+        with claim(receiver) as attempt:
+            assert attempt is not None
+            assert producer_row_writer(db, attempt)(ID, "desktop", profile_name="default", cwd=raw["workspace"]) == ID
+            receipt = attempt.receipt
+        assert not db._conn.in_transaction
+        assert db._conn.execute("SELECT count(*) FROM main.sessions WHERE id=?", (ID,)).fetchone()[0] == 0
+        temporary = db._conn.execute("SELECT cwd,profile_name FROM temp.sessions WHERE id=?", (ID,)).fetchone()
+        expected = ("/PRIVATE_FOREIGN_CWD", "foreign") if existing_temp else (raw["workspace"], "default")
+        assert tuple(temporary) == expected
+        db.close()
+        with sqlite3.connect(raw["store"]) as reopened:
+            assert reopened.execute("SELECT count(*) FROM main.sessions WHERE id=?", (ID,)).fetchone()[0] == 0
+        assert receipt is None
+        assert receiver.receive(receipt) == {"status": "unavailable", "candidate": None}
+        assert not (folder / "result.json").exists()
+    finally:
+        db.close()
+
+
+@pytest.mark.platforms("macos")
+@pytest.mark.parametrize("constraint", ["source_unique", "omitted_not_null"])
+def test_ignored_insert_cannot_acknowledge_a_row_absent_from_durable_store(tmp_path, monkeypatch, constraint):
+    import sqlite3
+    from tui_gateway.session_metadata_artifact import claim, producer_row_writer
+    from tui_gateway.session_metadata_artifact_reader import ArtifactReceiver
+
+    db, raw, folder = fixture_context(tmp_path, monkeypatch)
+    try:
+        sql = db._conn.execute("SELECT sql FROM main.sqlite_schema WHERE name='sessions'").fetchone()[0]
+        if constraint == "source_unique":
+            sql = sql.replace("source TEXT NOT NULL,", "source TEXT NOT NULL UNIQUE ON CONFLICT IGNORE,", 1)
+        else:
+            sql = sql.replace("git_metadata_generation INTEGER NOT NULL DEFAULT 0,",
+                              "git_metadata_generation INTEGER NOT NULL ON CONFLICT IGNORE DEFAULT NULL,", 1)
+        db._conn.execute("DROP TABLE main.sessions")
+        db._conn.execute(sql)
+        if constraint == "source_unique":
+            db._conn.execute("INSERT INTO main.sessions(id,source,profile_name,cwd,started_at) "
+                             "VALUES('20261203_110000_abcdef','desktop','PRIVATE_FOREIGN_PROFILE',?,0)",
+                             (b"PRIVATE_FOREIGN_CWD",))
+        receiver = ArtifactReceiver(raw, clock=lambda: 100_000, monotonic=lambda: 10)
+        with claim(receiver) as attempt:
+            assert producer_row_writer(db, attempt)(ID, "desktop", profile_name="default", cwd=raw["workspace"]) == ID
+            receipt = attempt.receipt
+        assert not db._conn.in_transaction
+        assert db._conn.execute("SELECT count(*) FROM main.sessions WHERE id=?", (ID,)).fetchone()[0] == 0
+        ordinary_id = "20261203_130000_abcdef"
+        assert db.create_session(ordinary_id, "desktop", profile_name="default", cwd=raw["workspace"]) == ordinary_id
+        assert db._conn.execute("SELECT count(*) FROM main.sessions WHERE id=?", (ordinary_id,)).fetchone()[0] == 0
+        db.close()
+        with sqlite3.connect(raw["store"]) as reopened:
+            assert reopened.execute("SELECT count(*) FROM main.sessions WHERE id=?", (ID,)).fetchone()[0] == 0
+        assert receipt is None
+        assert receiver.receive(receipt) == {"status": "unavailable", "candidate": None}
+        assert not (folder / "result.json").exists()
+    finally:
+        db.close()
+
+
+@pytest.mark.platforms("macos")
 def test_directory_fsync_failure_has_no_receipt_despite_visible_result(tmp_path, monkeypatch):
     from tui_gateway.session_metadata_artifact import claim
     from tui_gateway.session_metadata_artifact_reader import ArtifactReceiver
@@ -661,3 +737,137 @@ def test_acl_inspection_accepts_only_valid_darwin_empty_acl(fault):
         with pytest.raises(ArtifactUnavailable):
             _no_acl(lib, 10, descriptor=True)
     lib.acl_free.assert_called_once_with(1)
+
+
+@pytest.mark.platforms("macos")
+@pytest.mark.parametrize("foreign_count", [1, 25])
+def test_foreign_directories_are_never_traversed_by_capture_or_publication(tmp_path, monkeypatch, foreign_count, caplog):
+    import tui_gateway.session_metadata_artifact as artifact
+    from tui_gateway.session_metadata_artifact_reader import ArtifactReceiver
+
+    db, raw, folder = fixture_context(tmp_path, monkeypatch)
+    foreign = str(Path(raw["workspace"]).with_name("PRIVATE_FOREIGN_CWD"))
+    original_open, original_stat = os.open, os.stat
+    def safe_open(name, *args, **kwargs):
+        assert "PRIVATE_FOREIGN" not in os.fsdecode(name), "foreign directory traversal"
+        return original_open(name, *args, **kwargs)
+    def safe_stat(name, *args, **kwargs):
+        if not isinstance(name, int):
+            assert "PRIVATE_FOREIGN" not in os.fsdecode(name), "foreign path metadata inspection"
+        return original_stat(name, *args, **kwargs)
+    try:
+        db._execute_write(lambda conn: conn.executemany(
+            "INSERT INTO sessions(id,source,profile_name,cwd,started_at,model,title,origin_json,system_prompt) "
+            "VALUES(?,'desktop','default',?,0,'PRIVATE_FOREIGN_MODEL',?,"
+            "'PRIVATE_FOREIGN_ORIGIN','PRIVATE_FOREIGN_PROMPT')",
+            [(f"20261203_110000_{i:06x}", foreign, f"PRIVATE_FOREIGN_TITLE_{i}") for i in range(foreign_count)]))
+        monkeypatch.setattr(os, "open", safe_open)
+        monkeypatch.setattr(os, "stat", safe_stat)
+        receiver = ArtifactReceiver(raw, clock=lambda: 100_000, monotonic=lambda: 10)
+        with artifact.claim(receiver) as attempt:
+            result = artifact.producer_row_writer(db, attempt)(ID, "desktop", profile_name="default", cwd=raw["workspace"])
+            assert result == ID
+            receipt = attempt.receipt
+        assert receipt is not None and receiver.receive(receipt)["candidate"]["session_id"] == ID
+        assert "PRIVATE_FOREIGN" not in (folder / "result.json").read_text() + caplog.text
+    finally:
+        db.close()
+
+
+@pytest.mark.platforms("macos")
+def test_forged_foreign_candidate_is_rejected_before_traversal(tmp_path, monkeypatch):
+    import tui_gateway.session_metadata_artifact as artifact
+    from tui_gateway.session_metadata_artifact_reader import ArtifactReceiver
+
+    db, raw, folder = fixture_context(tmp_path, monkeypatch)
+    original_directory = artifact.directory
+    @contextmanager
+    def approved_only(path, **kwargs):
+        assert "PRIVATE_FOREIGN" not in str(path), "foreign directory traversal"
+        with original_directory(path, **kwargs) as fd:
+            yield fd
+    monkeypatch.setattr(artifact, "directory", approved_only)
+    try:
+        receiver = ArtifactReceiver(raw, clock=lambda: 100_000, monotonic=lambda: 10)
+        with artifact.claim(receiver) as attempt:
+            captured = db._create_session_with_metadata(ID, "desktop", metadata_request=attempt.capture_request(),
+                                                        profile_name="default", cwd=raw["workspace"])
+            foreign = replace(captured, candidate=(ID, "default", "/PRIVATE_FOREIGN_CWD"))
+            assert attempt.publish(foreign) is None
+        assert not (folder / "result.json").exists()
+    finally:
+        db.close()
+
+
+@pytest.mark.platforms("macos")
+@pytest.mark.parametrize("phase", ["before_request", "before_write", "before_publish", "before_receive", "selected"])
+def test_trusted_host_revocation_invalidates_attempt_receipt_and_cached_selection(tmp_path, monkeypatch, phase):
+    from tui_gateway.session_metadata_artifact import claim
+    from tui_gateway.session_metadata_artifact_reader import ArtifactReceiver
+
+    db, raw, _ = fixture_context(tmp_path, monkeypatch)
+    try:
+        receiver = ArtifactReceiver(raw, clock=lambda: 100_000, monotonic=lambda: 10)
+        with claim(receiver) as attempt:
+            if phase == "before_request":
+                receiver.revoke()
+            request = attempt.capture_request()
+            if phase == "before_write":
+                receiver.revoke()
+            captured = db._create_session_with_metadata(ID, "desktop", metadata_request=request,
+                                                        profile_name="default", cwd=raw["workspace"])
+            if phase in ("before_request", "before_write"):
+                assert captured is None
+            if phase == "before_publish":
+                receiver.revoke()
+            receipt = attempt.publish(captured)
+        assert not db._conn.in_transaction
+        assert db._conn.execute("SELECT id FROM sessions WHERE id=?", (ID,)).fetchone()[0] == ID
+        if phase in ("before_request", "before_write", "before_publish"):
+            assert receipt is None
+        if phase == "before_receive":
+            receiver.revoke()
+        if phase == "selected":
+            assert receiver.receive(receipt)["status"] == "selected"
+            receiver.revoke()
+        monkeypatch.setattr(os, "open", lambda *_a, **_k: pytest.fail("revoked receiver did I/O"))
+        assert receiver.current_result() == {"status": "unavailable", "candidate": None}
+        assert receiver.receive(receipt) == {"status": "unavailable", "candidate": None}
+        assert attempt.capture_request() is None
+    finally:
+        db.close()
+
+
+@pytest.mark.platforms("macos")
+def test_derived_default_profile_cannot_supply_explicit_capture_authority(tmp_path, monkeypatch):
+    from tui_gateway.session_metadata_artifact import claim
+    from tui_gateway.session_metadata_artifact_reader import ArtifactReceiver
+
+    db, raw, _ = fixture_context(tmp_path, monkeypatch)
+    try:
+        receiver = ArtifactReceiver(raw, clock=lambda: 100_000, monotonic=lambda: 10)
+        with claim(receiver) as attempt:
+            assert db._create_session_with_metadata(ID, "desktop", metadata_request=attempt.capture_request(),
+                                                    cwd=raw["workspace"]) is None
+        assert db._conn.execute("SELECT profile_name FROM sessions WHERE id=?", (ID,)).fetchone()[0] == "default"
+    finally:
+        db.close()
+
+
+@pytest.mark.platforms("macos")
+def test_context_replacement_retires_already_issued_capture_request(tmp_path, monkeypatch):
+    from tui_gateway.session_metadata_artifact import claim
+    from tui_gateway.session_metadata_artifact_reader import ArtifactReceiver
+
+    db, raw, _ = fixture_context(tmp_path, monkeypatch)
+    try:
+        receiver = ArtifactReceiver(raw, clock=lambda: 100_000, monotonic=lambda: 10)
+        with claim(receiver) as attempt:
+            request = attempt.capture_request()
+            receiver.replace({**raw, "generation": 2, "request_id": "b" * 32})
+            assert db._create_session_with_metadata(ID, "desktop", metadata_request=request,
+                                                    profile_name="default", cwd=raw["workspace"]) is None
+            assert attempt.publish(None) is None
+        assert db._conn.execute("SELECT id FROM sessions WHERE id=?", (ID,)).fetchone()[0] == ID
+    finally:
+        db.close()

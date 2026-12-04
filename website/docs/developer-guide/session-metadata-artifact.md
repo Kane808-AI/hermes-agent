@@ -4,29 +4,61 @@ Reader: Hermes maintainers and item 75 independent QA. Entity: Hermes infrastruc
 This is a source-only Agent OS IDE pilot. No production caller arms or invokes this path.
 Deployment, grant creation, live capture, cleanup and native Sessions binding remain separate approval gates.
 
-The approved design is
+The original approved design is
 `item-75-metadata-artifact-proposal-2026-12-03.md`,
 SHA-256 `a027c83f5f5d692109809bf7c4254fc57d8cf955cedf68d02745a8d4d15e9b42`.
+This source correction narrows its capture contract in response to item 78's scope packet,
+`item-78-private-sessions-live-pilot-scope-2026-12-03.md`,
+SHA-256 `ac360757dab18592ca65db10bcd8d9a855539bdc57f47c91718dfeda999ff0e8`.
+Independent code and storage QA must approve the exact correction before publication.
 The previous direct mutable-SQLite selector stays unsupported and is absent from this branch.
 
 ## Producer boundary
 
 `hermes_state_sessions.SessionSessionsMixin._create_session_with_metadata` is a private,
-explicit acknowledgement path. It captures after the normal upsert and parent inheritance,
-inside the producer's existing write callback. The existing `_execute_write` commits before
-returning that callback's result. Ordinary `create_session` still returns the durable ID.
+explicit acknowledgement path. Only the exact current, newly inserted durable row can be captured.
+Inside the producer's existing write callback, preflight requires an explicit full durable ID,
+TUI/Desktop source, explicit default profile and an explicit cwd exactly equal to the granted
+workspace. It proves that the ID is absent before the ordinary upsert. Capture runs after the
+normal upsert and parent inheritance. The existing `_execute_write` commits before returning
+that callback's result. Ordinary `create_session` still returns the durable ID.
+Capture also requires the ordinary session upsert's cursor to report exactly one affected row.
+A schema lookalike can silently ignore an insertion through a constraint conflict policy.
+That zero-row outcome stays unavailable without a further row query or a receipt.
 No additional connection, transaction, journal operation or raw database descriptor is introduced.
 
 `hermes_state_session_metadata.capture_metadata` checks all three queried main-schema objects
 and their complete schema-31 layouts before selecting values. Views, virtual/shadow tables,
 generated/hidden columns, extra or changed columns and invalid key/version cardinalities
-make capture unavailable. TEMP and attached objects cannot supply the metadata.
+make capture unavailable. TEMP and attached objects cannot supply the metadata. Triggers on
+`sessions` or `system_prompts` in main or TEMP also disable capture, because they could change
+the new row during the ordinary operation. The exact two non-cascading session foreign keys
+are checked without reading SQL/default text, so an added cascading scope relation is rejected.
+Preflight also rejects any TEMP relation named `sessions` or `system_prompts`, with SQLite's
+case-insensitive identifier spelling. Such a relation can redirect the producer's unqualified
+write away from the validated main table. This check reads schema names only. Ordinary writes
+retain their existing namespace and rollback behavior, while export stays unavailable without
+an acknowledgement or receipt.
 
-The bounded SQL reads only source, full durable ID, explicit profile and cwd from TUI/Desktop
-rows, plus the exact existing store-generation key, schema version and application ID.
-At most 20 cohort rows and one exact workspace match are supported. Every inspected row must
-have a valid full ID, default profile and canonical path. No prompt, model, origin, title,
-credential or lineage field enters capture. Export validation errors are contained inside the
+Preflight checks the primary-key index's unique, nonpartial BINARY layout, then uses a forced
+covering exact-ID existence seek returning only a constant. It never reads a persisted cwd,
+profile or source, including the current row's. Native query-plan tests verify the covering
+search. No `WHERE cwd = ?` scan supplies isolation. After the ordinary insert, capture uses the
+already validated explicit metadata. The new row's non-NULL scope values survive ordinary parent
+inheritance unchanged, and the write lock excludes a concurrent insertion of the same ID.
+The remaining value reads are the exact existing store-generation key, schema version and
+application ID. The capture carries no foreign row list or cwd list. Publication traverses only
+the approved workspace and the pre-existing approved store/artifact namespace.
+
+Existing IDs always produce unavailable, even if their incoming cwd matches the grant. An upsert
+can retain an older foreign cwd through `COALESCE`, so incoming arguments cannot prove its durable
+scope. Missing/inherited-only cwd or profile, a different source, mismatched store/physical identity,
+expired authority or unsupported schema also produces unavailable. Ordinary persistence still
+proceeds. No existing workspace row is used as a fallback. Other workspace matches, malformed
+foreign rows and foreign row counts have no effect on which row is captured.
+
+No prompt, model, origin, title, credential or lineage field enters capture.
+Export validation errors are contained inside the
 callback so they cannot roll back ordinary persistence. Genuine write and commit failures retain
 the existing rollback behavior.
 
@@ -46,8 +78,10 @@ environment opt-in or native adapter.
 The claim consumes one existing grant by rename. Its sole capture request is tied to the exact
 store, physical identity, request and receiver generation. Capture happens on natural persistence,
 never by manufacturing a session or prompt. A failed attempt cannot rearm or replay the grant.
-The wrapper forwards ordinary persistence arguments to their existing writer. The capture helper
-receives only the separate metadata request and the owner's active connection.
+The wrapper forwards ordinary persistence arguments to their existing writer. Preflight receives
+only the separate metadata request, explicit scope fields and the owner's active connection.
+The post-write capture helper receives a private preflight token bound to that connection.
+It is an internal producer ordering guarantee, not authentication against a malicious Python host.
 
 ## Private files and receipt
 
@@ -85,11 +119,18 @@ The host must call `current_result()` before every display or selection. It chec
 wall/monotonic high-water clocks and returns a fresh projection without reopening any file.
 Scope replacement requires a new request ID and strictly increasing receiver generation,
 immediately invalidating the old selection and receipt.
+On a trusted notification of source replacement or contradictory authority, the host calls
+`receiver.revoke()` to retire pending capture, receipt and cached selection. Replacement can
+establish a fresh context. No watcher or automatic detection is added. An unannounced source
+change can remain undetected until expiry.
 
 `selected` exposes exactly full session ID, profile, qualified store and cwd.
-`complete_empty` requires a successful committed, schema-valid complete bounded scan with no
-workspace match. Missing activity/grant/receipt, invalid metadata, ambiguity, over-cap cohorts,
-replacement, expiry or I/O failure means `unavailable`, never an empty observation.
+There is no workspace enumeration, uniqueness claim across the workspace, global row cap or
+`complete_empty` result. The receiver rejects that former status. Zero eligible current writes,
+missing activity/grant/receipt, existing or ambiguous identities, invalid metadata, replacement,
+revocation, expiry or I/O failure means `unavailable`. Several sessions may share a workspace.
+Only the one newly persisted by this operation is a candidate, so the exporter never chooses
+among them. Existing-session discovery needs a separately reviewed design and authority.
 
 This is a historical persisted-metadata candidate. It establishes no process liveness,
 runtime ID/incarnation, owner authority, child lineage or current source-change detection.
@@ -109,11 +150,15 @@ Without the trusted in-memory handoff, the result remains unavailable. Arbitrary
 or a malicious trusted Python host is outside this boundary.
 
 Synthetic acceptance lives in `tests/hermes_state/test_session_metadata_capture.py`,
+`test_session_metadata_scope.py`,
 `test_session_metadata_wal.py` and
 `tests/tui_gateway/test_session_metadata_artifact.py`. The standalone stdlib WAL probe also
 runs on the second installed SQLite build. It compares native persistence with and without
 capture in rollback and WAL modes, including a cooperating writer during schema preparation.
 Ordinary producer sidecars are allowed. The exporter and receiver must add none.
+Foreign-row canaries, SQL authorizers and filesystem tripwires check both capture and publication.
+These tests establish the application-field boundary. SQLite can still access co-located index
+and record pages internally, and ordinary producer persistence retains its normal data access.
 
 Independent code and storage/privacy QA must review the exact local commit before publication.
 Atlas must check the source-only gate before any PR. A later live decision must name the

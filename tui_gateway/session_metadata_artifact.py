@@ -63,8 +63,14 @@ class _Claim:
                 return None
             self.request_taken = True
             data = dict(self.context)
-            return CaptureRequest(data["workspace"], data["deadline"], self.receiver.now,
+            return CaptureRequest(data["workspace"], data["deadline"], self._capture_now,
                                   data["store"], (data["device"], data["inode"]), data["request_id"], data["generation"])
+
+    def _capture_now(self):
+        with self.receiver.lock:
+            if not self.receiver.current(self.context):
+                raise ArtifactUnavailable("Capture retired")
+            return self.receiver.now()
 
     def _check(self, root_fd, folder_fd):
         if (self.fd is None or _stamp(self.fd) != self.stamp
@@ -89,21 +95,16 @@ class _Claim:
         now = self.receiver.now()
         if not data["created_at"] <= captured.observed_at <= now < captured.expires_at <= data["deadline"]:
             raise ArtifactUnavailable("Capture expired")
-        for cwd in captured.cwds:
-            with directory(cwd):
-                pass
-        candidate = None
-        if captured.candidate is not None:
-            session_id, profile, cwd = captured.candidate
-            if cwd != data["workspace"] or profile != "default":
-                raise ArtifactUnavailable("Capture scope rejected")
-            candidate = {"session_id": session_id, "profile": profile, "cwd": cwd,
-                         "store": {"path": data["store"], "device": data["device"], "inode": data["inode"],
-                                   "store_id": captured.store_id, "application_id": captured.application_id}}
+        session_id, profile, cwd = captured.candidate
+        if cwd != data["workspace"] or profile != "default":
+            raise ArtifactUnavailable("Capture scope rejected")
+        candidate = {"session_id": session_id, "profile": profile, "cwd": cwd,
+                     "store": {"path": data["store"], "device": data["device"], "inode": data["inode"],
+                               "store_id": captured.store_id, "application_id": captured.application_id}}
         packet = {"version": 1, "kind": "workspace-candidate", "source": SOURCE, "build": data["build"],
                   "request_id": data["request_id"], "generation": data["generation"],
                   "publication_id": publication_id, "captured_at": captured.observed_at,
-                  "expires_at": captured.expires_at, "status": "selected" if candidate else "complete_empty",
+                  "expires_at": captured.expires_at, "status": "selected",
                   "candidate": candidate}
         encoded = json.dumps(packet, separators=(",", ":"), ensure_ascii=True).encode()
         if len(encoded) > MAX_BYTES:

@@ -11,7 +11,7 @@ from hermes_state_common import SCHEMA_SQL
 ID = "20261203_120000_abcdef"
 
 
-def test_capture_is_committed_and_uses_persisted_upsert_values(tmp_path):
+def test_existing_upsert_is_preserved_but_cannot_be_captured(tmp_path):
     from hermes_state_session_metadata import CaptureRequest
 
     workspace = str(tmp_path.resolve())
@@ -21,13 +21,23 @@ def test_capture_is_committed_and_uses_persisted_upsert_values(tmp_path):
         request = CaptureRequest(workspace, 200_000, lambda: 100_000, str(db.db_path), db._db_file_identity)
         result = db._create_session_with_metadata(ID, "desktop", metadata_request=request,
                                                    profile_name="default", cwd="/ignored/incoming")
-        assert result.candidate == (ID, "default", workspace)
-        assert result.observed_at == 100_000
-        assert len(result.store_id) == 32
+        assert result is None
         assert not db._conn.in_transaction
         assert db._conn.execute("SELECT cwd FROM sessions WHERE id=?", (ID,)).fetchone()[0] == workspace
     finally:
         db.close()
+
+
+def capture_fixture(conn, request):
+    from hermes_state_session_metadata import prepare_metadata, capture_metadata
+
+    prepared = prepare_metadata(conn, request, ID, "desktop", "default", request.workspace,
+                                request.store, request.identity)
+    if prepared is None:
+        return None
+    conn.execute("INSERT INTO main.sessions(id,source,profile_name,cwd,started_at) VALUES(?,'desktop','default',?,0)",
+                 (ID, request.workspace))
+    return capture_metadata(conn, prepared)
 
 
 @pytest.mark.parametrize("error", [ValueError, TypeError, RuntimeError])
@@ -67,7 +77,7 @@ def test_normal_insert_failure_keeps_rollback_semantics(tmp_path):
 
 @pytest.mark.parametrize("table", ["sessions", "schema_version", "state_meta"])
 def test_view_substitution_is_rejected_before_any_private_value(table):
-    from hermes_state_session_metadata import CaptureRequest, capture_metadata
+    from hermes_state_session_metadata import CaptureRequest
 
     conn = sqlite3.connect(":memory:")
     try:
@@ -81,7 +91,7 @@ def test_view_substitution_is_rejected_before_any_private_value(table):
         conn.execute("BEGIN IMMEDIATE")
         reads = []
         conn.set_authorizer(lambda *args: (reads.append(args), sqlite3.SQLITE_OK)[1])
-        assert capture_metadata(conn, CaptureRequest("/fixture/workspace", 200_000, lambda: 100_000)) is None
+        assert capture_fixture(conn, CaptureRequest("/fixture/workspace", 200_000, lambda: 100_000)) is None
         assert not any(action == sqlite3.SQLITE_READ and name == "private_rows"
                        for action, name, *_ in reads)
         assert conn.in_transaction
@@ -102,7 +112,7 @@ def test_view_substitution_is_rejected_before_any_private_value(table):
     "INSERT INTO schema_version(private_field) VALUES('canary')",
 ])
 def test_schema_and_cardinality_rejections_leave_producer_transaction_open(mutation):
-    from hermes_state_session_metadata import CaptureRequest, capture_metadata
+    from hermes_state_session_metadata import CaptureRequest
 
     conn = sqlite3.connect(":memory:")
     try:
@@ -114,15 +124,15 @@ def test_schema_and_cardinality_rejections_leave_producer_transaction_open(mutat
         conn.executescript(mutation)
         conn.commit()
         conn.execute("BEGIN IMMEDIATE")
-        assert capture_metadata(conn, CaptureRequest("/fixture/workspace", 200_000, lambda: 100_000)) is None
+        assert capture_fixture(conn, CaptureRequest("/fixture/workspace", 200_000, lambda: 100_000)) is None
         assert conn.in_transaction
         conn.commit()
     finally:
         conn.close()
 
 
-@pytest.mark.parametrize("count,matches,available", [(0, 0, True), (20, 1, True), (21, 1, False), (2, 2, False)])
-def test_complete_empty_exact_and_over_cap_cohorts(tmp_path, count, matches, available):
+@pytest.mark.parametrize("count,matches", [(0, 0), (20, 1), (21, 1), (2, 2)])
+def test_only_current_new_row_is_captured_regardless_of_other_workspace_matches(tmp_path, count, matches):
     from hermes_state_session_metadata import CaptureRequest
 
     db = SessionDB(tmp_path / "state.db")
@@ -132,13 +142,11 @@ def test_complete_empty_exact_and_over_cap_cohorts(tmp_path, count, matches, ava
                              [(f"20261203_120000_{i:06x}", "/fixture/workspace" if i < matches else "/fixture/other")
                               for i in range(count)])
         db._execute_write(seed)
-        # Non-cohort source stays outside the observation, even with invalid metadata.
         request = CaptureRequest("/fixture/workspace", 200_000, lambda: 100_000,
                                   str(db.db_path), db._db_file_identity)
-        result = db._create_session_with_metadata("not-an-interactive-id", "cli", metadata_request=request)
-        assert (result is not None) is available
-        if available:
-            assert (result.candidate is not None) is bool(matches)
+        result = db._create_session_with_metadata(ID, "desktop", metadata_request=request,
+                                                 profile_name="default", cwd="/fixture/workspace")
+        assert result.candidate == (ID, "default", "/fixture/workspace")
     finally:
         db.close()
 
@@ -149,10 +157,11 @@ def test_export_capture_reads_only_approved_sql_columns(tmp_path, monkeypatch):
     db = SessionDB(tmp_path / "state.db")
     reads = set()
     capture = metadata.capture_metadata
-    allowed = {"sessions": {"id", "profile_name", "cwd", "source"},
+    allowed = {"sessions": set(),
                "schema_version": {"version"}, "state_meta": {"key", "value"},
                "sqlite_master": {"name", "type", "tbl_name"},
                "pragma_table_list": {"schema", "name", "type", "ncol", "wr", "strict"},
+               "pragma_foreign_key_list": {"table", "from", "to", "on_update", "on_delete", "match"},
                "pragma_table_xinfo": {"cid", "name", "type", "notnull", "pk", "hidden"}}
     def observed(conn, request):
         def authorizer(action, first, second, database, trigger):
@@ -174,7 +183,7 @@ def test_export_capture_reads_only_approved_sql_columns(tmp_path, monkeypatch):
                                                     model="PRIVATE_MODEL", origin_json="PRIVATE_ORIGIN",
                                                     system_prompt="PRIVATE_PROMPT")
         assert captured is not None
-        assert {column for table, column in reads if table == "sessions"} == {"id", "profile_name", "cwd", "source"}
+        assert not any(table == "sessions" for table, _ in reads)
     finally:
         db.close()
 
@@ -207,7 +216,7 @@ def test_commit_failure_discards_capture_and_rolls_back(tmp_path):
         db.close()
 
 
-def test_capture_after_parent_inheritance_uses_actual_child_metadata(tmp_path):
+def test_inherited_scope_is_persisted_but_not_exported_without_explicit_scope(tmp_path):
     from hermes_state_session_metadata import CaptureRequest
 
     db = SessionDB(tmp_path / "state.db")
@@ -218,13 +227,14 @@ def test_capture_after_parent_inheritance_uses_actual_child_metadata(tmp_path):
                                   str(db.db_path), db._db_file_identity)
         result = db._create_session_with_metadata(ID, "desktop", metadata_request=request,
                                                   parent_session_id=parent, profile_name="default")
-        assert result.candidate == (ID, "default", str(tmp_path))
+        assert result is None
+        assert db._conn.execute("SELECT cwd FROM sessions WHERE id=?", (ID,)).fetchone()[0] == str(tmp_path)
     finally:
         db.close()
 
 
 def test_store_generation_key_requires_exact_binary_identity():
-    from hermes_state_session_metadata import CaptureRequest, capture_metadata
+    from hermes_state_session_metadata import CaptureRequest
 
     conn = sqlite3.connect(":memory:")
     try:
@@ -234,13 +244,14 @@ def test_store_generation_key_requires_exact_binary_identity():
         conn.execute("PRAGMA application_id=12345")
         conn.commit()
         conn.execute("BEGIN IMMEDIATE")
-        assert capture_metadata(conn, CaptureRequest("/fixture/workspace", 200_000, lambda: 100_000)) is None
+        assert capture_fixture(conn, CaptureRequest("/fixture/workspace", 200_000, lambda: 100_000)) is None
     finally:
         conn.close()
 
 
-def test_temp_and_attached_shadows_cannot_supply_metadata():
-    from hermes_state_session_metadata import CaptureRequest, capture_metadata
+@pytest.mark.parametrize("namespace", ["temp", "other"])
+def test_temp_write_shadow_disables_capture_and_attached_shadows_cannot_supply_metadata(namespace):
+    from hermes_state_session_metadata import CaptureRequest
 
     conn = sqlite3.connect(":memory:")
     try:
@@ -249,15 +260,17 @@ def test_temp_and_attached_shadows_cannot_supply_metadata():
         conn.execute("INSERT INTO main.state_meta VALUES('db_file_generation',?)", ("d" * 32,))
         conn.execute("PRAGMA main.application_id=12345")
         conn.execute("ATTACH DATABASE ':memory:' AS other")
-        for namespace in ("temp", "other"):
-            conn.execute(f"CREATE TABLE {namespace}.sessions(private_field TEXT)")
-            conn.execute(f"INSERT INTO {namespace}.sessions VALUES('PRIVATE_SHADOW_CANARY')")
-            conn.execute(f"CREATE TABLE {namespace}.schema_version(private_field TEXT)")
-            conn.execute(f"CREATE TABLE {namespace}.state_meta(private_field TEXT)")
+        conn.execute(f"CREATE TABLE {namespace}.sessions(private_field TEXT)")
+        conn.execute(f"INSERT INTO {namespace}.sessions VALUES('PRIVATE_SHADOW_CANARY')")
+        conn.execute(f"CREATE TABLE {namespace}.schema_version(private_field TEXT)")
+        conn.execute(f"CREATE TABLE {namespace}.state_meta(private_field TEXT)")
         conn.commit()
         conn.execute("BEGIN IMMEDIATE")
-        result = capture_metadata(conn, CaptureRequest("/fixture/workspace", 200_000, lambda: 100_000))
-        assert result is not None and result.candidate is None and result.store_id == "d" * 32
+        result = capture_fixture(conn, CaptureRequest("/fixture/workspace", 200_000, lambda: 100_000))
+        if namespace == "temp":
+            assert result is None
+        else:
+            assert result.candidate == (ID, "default", "/fixture/workspace") and result.store_id == "d" * 32
     finally:
         conn.close()
 
@@ -265,7 +278,7 @@ def test_temp_and_attached_shadows_cannot_supply_metadata():
 @pytest.mark.parametrize("field,value", [("profile_name", None), ("profile_name", "borrowed"),
                                        ("cwd", None), ("cwd", "/fixture/../workspace"),
                                        ("id", "draft-id")])
-def test_one_invalid_foreign_cohort_row_rejects_the_whole_capture(tmp_path, field, value):
+def test_invalid_foreign_row_cannot_affect_current_new_row_capture(tmp_path, field, value):
     from hermes_state_session_metadata import CaptureRequest
 
     db = SessionDB(tmp_path / "state.db")
@@ -274,8 +287,10 @@ def test_one_invalid_foreign_cohort_row_rejects_the_whole_capture(tmp_path, fiel
         db._execute_write(lambda conn: conn.execute(f"UPDATE main.sessions SET {field}=?", (value,)))
         request = CaptureRequest("/fixture/workspace", 200_000, lambda: 100_000,
                                   str(db.db_path), db._db_file_identity)
-        assert db._create_session_with_metadata("ordinary-cli-row", "cli", metadata_request=request) is None
-        assert db._conn.execute("SELECT id FROM main.sessions WHERE id='ordinary-cli-row'").fetchone() is not None
+        target = "20261203_130000_abcdef"
+        captured = db._create_session_with_metadata(target, "desktop", metadata_request=request,
+                                                   profile_name="default", cwd="/fixture/workspace")
+        assert captured.candidate == (target, "default", "/fixture/workspace")
     finally:
         db.close()
 
