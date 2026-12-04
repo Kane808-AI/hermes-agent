@@ -22,6 +22,9 @@ TUI/Desktop source, explicit default profile and an explicit cwd exactly equal t
 workspace. It proves that the ID is absent before the ordinary upsert. Capture runs after the
 normal upsert and parent inheritance. The existing `_execute_write` commits before returning
 that callback's result. Ordinary `create_session` still returns the durable ID.
+Capture also requires the ordinary session upsert's cursor to report exactly one affected row.
+A schema lookalike can silently ignore an insertion through a constraint conflict policy.
+That zero-row outcome stays unavailable without a further row query or a receipt.
 No additional connection, transaction, journal operation or raw database descriptor is introduced.
 
 `hermes_state_session_metadata.capture_metadata` checks all three queried main-schema objects

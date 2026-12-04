@@ -406,7 +406,7 @@ class SessionSessionsMixin:
                                                 str(self.db_path), self._db_file_identity)
                 except (ValueError, TypeError, RuntimeError, OverflowError, KeyError, AttributeError):
                     prepared = None  # Export shape failures cannot prevent ordinary persistence.
-            conn.execute(
+            inserted_rows = conn.execute(
                 """INSERT INTO sessions (
                    id, source, created_source, user_id, session_key, chat_id, chat_type, thread_id,
                    model, model_config, system_prompt, system_prompt_hash,
@@ -457,12 +457,13 @@ class SessionSessionsMixin:
                     parent_session_id, cwd, profile_name, transport_profile, git_repo_root, origin_json,
                     display_name, time.time(),
                 ),
-            )
+            ).rowcount
             if system_prompt_hash is not None:
                 self._delete_unreferenced_system_prompts(conn)
             if parent_session_id:
                 self._inherit_parent_session_metadata(conn, session_id)
-            if prepared is not None:
+            # A shape-compatible table can silently ignore an insert through its conflict policy.
+            if prepared is not None and inserted_rows == 1:
                 try:
                     from hermes_state_session_metadata import capture_metadata
                     return capture_metadata(conn, prepared)
