@@ -249,7 +249,8 @@ def test_store_generation_key_requires_exact_binary_identity():
         conn.close()
 
 
-def test_temp_and_attached_shadows_cannot_supply_metadata():
+@pytest.mark.parametrize("namespace", ["temp", "other"])
+def test_temp_write_shadow_disables_capture_and_attached_shadows_cannot_supply_metadata(namespace):
     from hermes_state_session_metadata import CaptureRequest
 
     conn = sqlite3.connect(":memory:")
@@ -259,15 +260,17 @@ def test_temp_and_attached_shadows_cannot_supply_metadata():
         conn.execute("INSERT INTO main.state_meta VALUES('db_file_generation',?)", ("d" * 32,))
         conn.execute("PRAGMA main.application_id=12345")
         conn.execute("ATTACH DATABASE ':memory:' AS other")
-        for namespace in ("temp", "other"):
-            conn.execute(f"CREATE TABLE {namespace}.sessions(private_field TEXT)")
-            conn.execute(f"INSERT INTO {namespace}.sessions VALUES('PRIVATE_SHADOW_CANARY')")
-            conn.execute(f"CREATE TABLE {namespace}.schema_version(private_field TEXT)")
-            conn.execute(f"CREATE TABLE {namespace}.state_meta(private_field TEXT)")
+        conn.execute(f"CREATE TABLE {namespace}.sessions(private_field TEXT)")
+        conn.execute(f"INSERT INTO {namespace}.sessions VALUES('PRIVATE_SHADOW_CANARY')")
+        conn.execute(f"CREATE TABLE {namespace}.schema_version(private_field TEXT)")
+        conn.execute(f"CREATE TABLE {namespace}.state_meta(private_field TEXT)")
         conn.commit()
         conn.execute("BEGIN IMMEDIATE")
         result = capture_fixture(conn, CaptureRequest("/fixture/workspace", 200_000, lambda: 100_000))
-        assert result.candidate == (ID, "default", "/fixture/workspace") and result.store_id == "d" * 32
+        if namespace == "temp":
+            assert result is None
+        else:
+            assert result.candidate == (ID, "default", "/fixture/workspace") and result.store_id == "d" * 32
     finally:
         conn.close()
 

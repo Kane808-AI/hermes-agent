@@ -109,10 +109,13 @@ def prepare_metadata(conn, request, session_id, source, profile, cwd, store, ide
         return None
     if not _schema(conn):
         return None
+    # TEMP relations must not redirect the producer's unqualified writes away from main.
     # No trigger may change the proven insert or its explicit non-NULL scope fields.
     for namespace in ("main", "temp"):
-        if conn.execute(f"SELECT 1 FROM {namespace}.sqlite_schema WHERE type='trigger' "
-                        "AND tbl_name IN ('sessions','system_prompts') LIMIT 1").fetchone():
+        if conn.execute(f"SELECT 1 FROM {namespace}.sqlite_schema WHERE "
+                        "(type='trigger' AND tbl_name COLLATE NOCASE IN ('sessions','system_prompts')) "
+                        "OR (?='temp' AND name COLLATE NOCASE IN ('sessions','system_prompts')) LIMIT 1",
+                        (namespace,)).fetchone():
             return None
     keys = conn.execute('SELECT name,"unique",origin,partial FROM pragma_index_list(\'sessions\',\'main\') '
                         "WHERE origin='pk'").fetchall()

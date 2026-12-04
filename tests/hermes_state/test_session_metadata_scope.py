@@ -184,3 +184,72 @@ def test_existing_foreign_row_is_unavailable_without_export_value_reads(tmp_path
         assert db._conn.execute("SELECT cwd FROM sessions WHERE id=?", (ID,)).fetchone()[0] == "/PRIVATE_FOREIGN_CWD"
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("name,kind", [("sessions", "TABLE"), ("SeSsIoNs", "VIEW"),
+                                      ("system_prompts", "VIEW"), ("SyStEm_PrOmPtS", "TABLE")])
+def test_temp_write_shadows_are_rejected_without_reading_private_values(name, kind):
+    from hermes_state_session_metadata import prepare_metadata
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.executescript(SCHEMA_SQL)
+        conn.execute("CREATE TEMP TABLE private_shadow_values(cwd,profile_name,source)")
+        conn.execute("INSERT INTO private_shadow_values VALUES(?,?,?)",
+                     (b"PRIVATE_FOREIGN_CWD", "PRIVATE_FOREIGN_PROFILE", "PRIVATE_FOREIGN_SOURCE"))
+        conn.execute(f'CREATE TEMP {kind} "{name}" AS SELECT * FROM private_shadow_values')
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        def deny_values(action, table, column, *_):
+            assert not (action == sqlite3.SQLITE_READ and table.lower() in
+                        {"sessions", "system_prompts", "private_shadow_values"}), "shadow value read"
+            return sqlite3.SQLITE_OK
+        conn.set_authorizer(deny_values)
+        request = CaptureRequest("/fixture/workspace", 200_000, lambda: 100_000)
+        changes = conn.total_changes
+        assert prepare_metadata(conn, request, ID, "desktop", "default", request.workspace, None, None) is None
+        assert conn.in_transaction and conn.total_changes == changes
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("failure", ["write", "commit"])
+@pytest.mark.parametrize("armed", [False, True])
+def test_temp_write_shadow_preserves_ordinary_rollback(tmp_path, failure, armed):
+    db = SessionDB(tmp_path / "state.db")
+    connection = db._conn
+    injected = sqlite3.OperationalError("synthetic commit rejection")
+    class FailedCommit:
+        def __getattr__(self, name):
+            return getattr(connection, name)
+        def commit(self):
+            raise injected
+    try:
+        for table in ("system_prompts", "sessions"):
+            sql = connection.execute("SELECT sql FROM main.sqlite_schema WHERE name=?", (table,)).fetchone()[0]
+            if failure == "write" and table == "sessions":
+                sql = sql.replace("source TEXT NOT NULL,", "source TEXT NOT NULL CHECK(source <> 'desktop'),", 1)
+            connection.execute(sql.replace("CREATE TABLE ", "CREATE TEMP TABLE ", 1))
+        if failure == "commit":
+            db._conn = FailedCommit()
+        request = CaptureRequest(str(tmp_path), 200_000, lambda: 100_000,
+                                 str(db.db_path), db._db_file_identity)
+        with pytest.raises(sqlite3.Error) as caught:
+            if armed:
+                db._create_session_with_metadata(ID, "desktop", metadata_request=request,
+                                                  profile_name="default", cwd=str(tmp_path),
+                                                  system_prompt="PRIVATE_ROLLBACK_PROMPT")
+            else:
+                db.create_session(ID, "desktop", profile_name="default", cwd=str(tmp_path),
+                                  system_prompt="PRIVATE_ROLLBACK_PROMPT")
+        if failure == "commit":
+            assert caught.value is injected
+        else:
+            assert isinstance(caught.value, sqlite3.IntegrityError)
+        assert not connection.in_transaction
+        for namespace in ("main", "temp"):
+            for table in ("sessions", "system_prompts"):
+                assert connection.execute(f"SELECT count(*) FROM {namespace}.{table}").fetchone()[0] == 0
+    finally:
+        db._conn = connection
+        db.close()

@@ -31,6 +31,11 @@ make capture unavailable. TEMP and attached objects cannot supply the metadata. 
 `sessions` or `system_prompts` in main or TEMP also disable capture, because they could change
 the new row during the ordinary operation. The exact two non-cascading session foreign keys
 are checked without reading SQL/default text, so an added cascading scope relation is rejected.
+Preflight also rejects any TEMP relation named `sessions` or `system_prompts`, with SQLite's
+case-insensitive identifier spelling. Such a relation can redirect the producer's unqualified
+write away from the validated main table. This check reads schema names only. Ordinary writes
+retain their existing namespace and rollback behavior, while export stays unavailable without
+an acknowledgement or receipt.
 
 Preflight checks the primary-key index's unique, nonpartial BINARY layout, then uses a forced
 covering exact-ID existence seek returning only a constant. It never reads a persisted cwd,

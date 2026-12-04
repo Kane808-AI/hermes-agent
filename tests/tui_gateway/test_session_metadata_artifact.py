@@ -70,6 +70,42 @@ def test_post_commit_receipt_unlocks_exact_artifact_only(tmp_path, monkeypatch):
 
 
 @pytest.mark.platforms("macos")
+@pytest.mark.parametrize("existing_temp", [False, True])
+def test_temp_session_write_cannot_acknowledge_a_row_absent_from_durable_store(tmp_path, monkeypatch, existing_temp):
+    import sqlite3
+    from tui_gateway.session_metadata_artifact import claim, producer_row_writer
+    from tui_gateway.session_metadata_artifact_reader import ArtifactReceiver
+
+    db, raw, folder = fixture_context(tmp_path, monkeypatch)
+    try:
+        for table in ("system_prompts", "sessions"):
+            sql = db._conn.execute("SELECT sql FROM main.sqlite_schema WHERE name=?", (table,)).fetchone()[0]
+            db._conn.execute(sql.replace("CREATE TABLE ", "CREATE TEMP TABLE ", 1))
+        if existing_temp:
+            db._conn.execute("INSERT INTO temp.sessions(id,source,profile_name,cwd,started_at) "
+                             "VALUES(?,'desktop','foreign','/PRIVATE_FOREIGN_CWD',0)", (ID,))
+            db._conn.commit()
+        receiver = ArtifactReceiver(raw, clock=lambda: 100_000, monotonic=lambda: 10)
+        with claim(receiver) as attempt:
+            assert attempt is not None
+            assert producer_row_writer(db, attempt)(ID, "desktop", profile_name="default", cwd=raw["workspace"]) == ID
+            receipt = attempt.receipt
+        assert not db._conn.in_transaction
+        assert db._conn.execute("SELECT count(*) FROM main.sessions WHERE id=?", (ID,)).fetchone()[0] == 0
+        temporary = db._conn.execute("SELECT cwd,profile_name FROM temp.sessions WHERE id=?", (ID,)).fetchone()
+        expected = ("/PRIVATE_FOREIGN_CWD", "foreign") if existing_temp else (raw["workspace"], "default")
+        assert tuple(temporary) == expected
+        db.close()
+        with sqlite3.connect(raw["store"]) as reopened:
+            assert reopened.execute("SELECT count(*) FROM main.sessions WHERE id=?", (ID,)).fetchone()[0] == 0
+        assert receipt is None
+        assert receiver.receive(receipt) == {"status": "unavailable", "candidate": None}
+        assert not (folder / "result.json").exists()
+    finally:
+        db.close()
+
+
+@pytest.mark.platforms("macos")
 def test_directory_fsync_failure_has_no_receipt_despite_visible_result(tmp_path, monkeypatch):
     from tui_gateway.session_metadata_artifact import claim
     from tui_gateway.session_metadata_artifact_reader import ArtifactReceiver
