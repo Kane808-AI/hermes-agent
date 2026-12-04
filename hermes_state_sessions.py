@@ -393,10 +393,19 @@ class SessionSessionsMixin:
         sidebar even though its transcript is intact (#99222). Stores outside the profile tree (explicit
         ``db_path`` in tests, ad-hoc copies) derive nothing and keep NULL — never guess.
         """
+        explicit_profile = profile_name
         if not (profile_name or "").strip():
             profile_name = self._own_profile_name()
         def _do(conn):
             system_prompt_hash = self._store_system_prompt(conn, system_prompt)
+            prepared = None
+            if _metadata_request is not None:
+                try:
+                    from hermes_state_session_metadata import prepare_metadata
+                    prepared = prepare_metadata(conn, _metadata_request, session_id, source, explicit_profile, cwd,
+                                                str(self.db_path), self._db_file_identity)
+                except (ValueError, TypeError, RuntimeError, OverflowError, KeyError, AttributeError):
+                    prepared = None  # Export shape failures cannot prevent ordinary persistence.
             conn.execute(
                 """INSERT INTO sessions (
                    id, source, created_source, user_id, session_key, chat_id, chat_type, thread_id,
@@ -453,14 +462,10 @@ class SessionSessionsMixin:
                 self._delete_unreferenced_system_prompts(conn)
             if parent_session_id:
                 self._inherit_parent_session_metadata(conn, session_id)
-            if _metadata_request is not None:
+            if prepared is not None:
                 try:
-                    from hermes_state_session_metadata import CaptureRequest, capture_metadata
-                    if (type(_metadata_request) is not CaptureRequest
-                            or _metadata_request.store != str(self.db_path)
-                            or _metadata_request.identity != self._db_file_identity):
-                        return None
-                    return capture_metadata(conn, _metadata_request)
+                    from hermes_state_session_metadata import capture_metadata
+                    return capture_metadata(conn, prepared)
                 except (ValueError, TypeError, RuntimeError, OverflowError, KeyError, AttributeError):
                     # Only export shape/validation failures are unavailable. SQLite/OS errors and
                     # cancellation retain _execute_write's native rollback/error path.

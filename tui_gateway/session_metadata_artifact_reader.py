@@ -102,8 +102,6 @@ def _valid_packet(raw, context, receipt, now):
             or not 0 < end - start <= 30_000 or end > expected["deadline"] or end != receipt.expires_at):
         return False
     candidate = raw["candidate"]
-    if raw["status"] == "complete_empty":
-        return candidate is None
     if raw["status"] != "selected" or not shape(candidate, {"session_id", "profile", "cwd", "store"}):
         return False
     store = candidate["store"]
@@ -151,6 +149,12 @@ class ArtifactReceiver:
                 raise ArtifactUnavailable("Replacement rejected")
             self.context, self.seal, self.active = replacement, object(), True
             self.consumed, self._accepted = False, None
+
+    def revoke(self):
+        """Trusted host notification retires authority, including a cached result and old receipts."""
+        with self.lock:
+            self.active, self.consumed, self._accepted = False, True, None
+            self.seal = object()
 
     def receive(self, receipt):
         unavailable = {"status": "unavailable", "candidate": None}

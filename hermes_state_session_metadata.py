@@ -1,6 +1,6 @@
 """Dormant producer capture on the caller's existing write transaction. No file I/O or opens."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 import re
 from typing import Callable
@@ -28,6 +28,14 @@ _LAYOUTS = {"sessions": _SESSIONS, "schema_version": ((0, "version", "INTEGER", 
             "state_meta": ((0, "key", "TEXT", 0, 1, 0), (1, "value", "TEXT", 0, 0, 0))}
 _ID = re.compile(r"[0-9]{8}_[0-9]{6}_[0-9a-f]{6}")
 _UUID = re.compile(r"[0-9a-f]{32}")
+_EXISTS = ("SELECT 1 FROM main.sessions INDEXED BY sqlite_autoindex_sessions_1 "
+           "WHERE id COLLATE BINARY=? LIMIT 1")
+
+
+@dataclass(frozen=True, slots=True)
+class _NewRow:
+    connection: object
+    candidate: tuple[str, str, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,16 +47,16 @@ class CaptureRequest:
     identity: tuple[int, int] | None = None
     request_id: str | None = None
     generation: int = 0
+    _row: _NewRow | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class CapturedMetadata:
-    candidate: tuple[str, str, str] | None
+    candidate: tuple[str, str, str]
     store_id: str
     application_id: int
     observed_at: int
     expires_at: int
-    cwds: tuple[str, ...]
     store: str | None
     identity: tuple[int, int] | None
     request_id: str | None
@@ -75,11 +83,55 @@ def _schema(conn) -> bool:
                                (name,)).fetchall()
         if tuple(tuple(row) for row in columns) != expected:
             return False
+    relations = conn.execute('SELECT "table","from","to",on_update,on_delete,match FROM '
+                             'pragma_foreign_key_list(\'sessions\',\'main\') ORDER BY "from"').fetchall()
+    if [tuple(row) for row in relations] != [
+            ("sessions", "parent_session_id", "id", "NO ACTION", "NO ACTION", "NONE"),
+            ("system_prompts", "system_prompt_hash", "hash", "NO ACTION", "NO ACTION", "NONE")]:
+        return False
     return True
 
 
+def prepare_metadata(conn, request, session_id, source, profile, cwd, store, identity):
+    """Prove a fresh, explicitly scoped insertion without fetching any persisted row values.
+
+    Called under the owner's BEGIN IMMEDIATE, before its upsert. Existing IDs are unavailable:
+    COALESCE could preserve a foreign cwd even when the incoming cwd matches the grant.
+    """
+    if (type(request) is not CaptureRequest or not conn.in_transaction
+            or request.store != store or request.identity != identity
+            or not canonical_text(request.workspace) or type(session_id) is not str or not _ID.fullmatch(session_id)
+            or type(source) is not str or source not in ("tui", "desktop")
+            or type(profile) is not str or profile != "default" or type(cwd) is not str or cwd != request.workspace):
+        return None
+    observed = request.clock()
+    if type(observed) is not int or type(request.deadline) is not int or not 0 <= observed < request.deadline:
+        return None
+    if not _schema(conn):
+        return None
+    # No trigger may change the proven insert or its explicit non-NULL scope fields.
+    for namespace in ("main", "temp"):
+        if conn.execute(f"SELECT 1 FROM {namespace}.sqlite_schema WHERE type='trigger' "
+                        "AND tbl_name IN ('sessions','system_prompts') LIMIT 1").fetchone():
+            return None
+    keys = conn.execute('SELECT name,"unique",origin,partial FROM pragma_index_list(\'sessions\',\'main\') '
+                        "WHERE origin='pk'").fetchall()
+    if [tuple(row) for row in keys] != [("sqlite_autoindex_sessions_1", 1, "pk", 0)]:
+        return None
+    columns = conn.execute('SELECT seqno,cid,name,desc,coll,key FROM '
+                           "pragma_index_xinfo('sqlite_autoindex_sessions_1','main')").fetchall()
+    if [tuple(row) for row in columns] != [(0, 0, "id", 0, "BINARY", 1), (1, -1, None, 0, "BINARY", 0)]:
+        return None
+    # Forced, covering BINARY primary-key seek, not a cwd predicate or a cohort scan.
+    if conn.execute(_EXISTS, (session_id,)).fetchone() is not None:
+        return None
+    return replace(request, _row=_NewRow(conn, (session_id, profile, cwd)))
+
+
 def capture_metadata(conn, request: CaptureRequest) -> CapturedMetadata | None:
-    if type(request) is not CaptureRequest or not conn.in_transaction or not canonical_text(request.workspace):
+    if (type(request) is not CaptureRequest or not conn.in_transaction or not canonical_text(request.workspace)
+            or type(request._row) is not _NewRow or request._row.connection is not conn
+            or request._row.candidate[1:] != ("default", request.workspace)):
         return None
     if not _schema(conn):
         return None
@@ -96,21 +148,6 @@ def capture_metadata(conn, request: CaptureRequest) -> CapturedMetadata | None:
     observed = request.clock()
     if type(observed) is not int or type(request.deadline) is not int or not 0 <= observed < request.deadline:
         return None
-    rows = conn.execute("SELECT id,profile_name,cwd FROM main.sessions "
-                        "WHERE source COLLATE BINARY IN ('tui','desktop') LIMIT 21").fetchall()
-    if len(rows) > 20:
-        return None
-    seen, candidates, cwds = set(), [], []
-    for session_id, profile, cwd in rows:
-        if (type(session_id) is not str or not _ID.fullmatch(session_id) or session_id in seen
-                or type(profile) is not str or profile != "default" or not canonical_text(cwd)):
-            return None
-        seen.add(session_id)
-        cwds.append(cwd)
-        if cwd == request.workspace:
-            candidates.append((session_id, profile, cwd))
-    if len(candidates) > 1:
-        return None
-    return CapturedMetadata(candidates[0] if candidates else None, generation[0][1], application,
-                            observed, min(observed + 30_000, request.deadline), tuple(cwds), request.store,
+    return CapturedMetadata(request._row.candidate, generation[0][1], application,
+                            observed, min(observed + 30_000, request.deadline), request.store,
                             request.identity, request.request_id, request.generation)
