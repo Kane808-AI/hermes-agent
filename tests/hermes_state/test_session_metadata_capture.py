@@ -30,7 +30,7 @@ def test_capture_is_committed_and_uses_persisted_upsert_values(tmp_path):
         db.close()
 
 
-@pytest.mark.parametrize("error", [ValueError, TypeError, sqlite3.OperationalError, RuntimeError])
+@pytest.mark.parametrize("error", [ValueError, TypeError, RuntimeError])
 def test_export_validation_failure_does_not_roll_back_normal_insert(tmp_path, monkeypatch, caplog, error):
     import hermes_state_session_metadata as metadata
 
@@ -276,5 +276,71 @@ def test_one_invalid_foreign_cohort_row_rejects_the_whole_capture(tmp_path, fiel
                                   str(db.db_path), db._db_file_identity)
         assert db._create_session_with_metadata("ordinary-cli-row", "cli", metadata_request=request) is None
         assert db._conn.execute("SELECT id FROM main.sessions WHERE id='ordinary-cli-row'").fetchone() is not None
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("code,message", [(sqlite3.SQLITE_IOERR, "disk I/O error"),
+                                         (sqlite3.SQLITE_FULL, "database or disk is full")])
+def test_native_storage_error_is_not_reclassified_as_export_unavailable(tmp_path, monkeypatch, code, message):
+    import hermes_state_session_metadata as metadata
+
+    db = SessionDB(tmp_path / "state.db")
+    injected = sqlite3.OperationalError(message)
+    injected.sqlite_errorcode = code
+    def failed(conn, request):
+        raise injected
+    monkeypatch.setattr(metadata, "capture_metadata", failed)
+    try:
+        request = metadata.CaptureRequest(str(tmp_path.resolve()), 200_000, lambda: 100_000,
+                                          str(db.db_path), db._db_file_identity)
+        with pytest.raises(sqlite3.Error) as caught:
+            db._create_session_with_metadata(ID, "desktop", metadata_request=request,
+                                              profile_name="default", cwd=str(tmp_path.resolve()))
+        assert caught.value is injected
+        assert not db._conn.in_transaction
+        assert db._conn.execute("SELECT id FROM main.sessions WHERE id=?", (ID,)).fetchone() is None
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("error", [KeyError, AttributeError])
+def test_export_shape_error_does_not_rollback_ordinary_row(tmp_path, monkeypatch, error, caplog):
+    import hermes_state_session_metadata as metadata
+
+    db = SessionDB(tmp_path / "state.db")
+    def failed(conn, request):
+        raise error("SYNTHETIC_EXPORT_SHAPE_ERROR")
+    monkeypatch.setattr(metadata, "capture_metadata", failed)
+    try:
+        request = metadata.CaptureRequest(str(tmp_path.resolve()), 200_000, lambda: 100_000,
+                                          str(db.db_path), db._db_file_identity)
+        assert db._create_session_with_metadata(ID, "desktop", metadata_request=request,
+                                                profile_name="default", cwd=str(tmp_path.resolve())) is None
+        assert not db._conn.in_transaction
+        assert db._conn.execute("SELECT id FROM main.sessions WHERE id=?", (ID,)).fetchone()[0] == ID
+        assert "SYNTHETIC_EXPORT_SHAPE_ERROR" not in caplog.text
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("error", [sqlite3.OperationalError, OSError, KeyboardInterrupt])
+def test_capture_engine_os_and_cancellation_errors_keep_native_transaction_path(tmp_path, monkeypatch, error):
+    import hermes_state_session_metadata as metadata
+
+    db = SessionDB(tmp_path / "state.db")
+    injected = error("SYNTHETIC_NATIVE_FAILURE")
+    def failed(conn, request):
+        raise injected
+    monkeypatch.setattr(metadata, "capture_metadata", failed)
+    try:
+        request = metadata.CaptureRequest(str(tmp_path.resolve()), 200_000, lambda: 100_000,
+                                          str(db.db_path), db._db_file_identity)
+        with pytest.raises(error) as caught:
+            db._create_session_with_metadata(ID, "desktop", metadata_request=request,
+                                              profile_name="default", cwd=str(tmp_path.resolve()))
+        assert caught.value is injected
+        assert not db._conn.in_transaction
+        assert db._conn.execute("SELECT id FROM main.sessions WHERE id=?", (ID,)).fetchone() is None
     finally:
         db.close()

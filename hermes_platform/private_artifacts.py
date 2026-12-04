@@ -36,24 +36,37 @@ def _lib():
 
 
 def _no_acl(lib, value, *, descriptor):
-    call = lib.acl_get_fd_np if descriptor else lib.acl_get_link_np
-    call.argtypes = [c.c_int if descriptor else c.c_char_p, c.c_int]
-    call.restype = c.c_void_p
-    c.set_errno(0)
-    acl = call(value, 0x100)  # ACL_TYPE_EXTENDED
-    if not acl:
-        # Darwin returns ENOENT for an absent extended-ACL property. The object is stat-checked separately.
-        if c.get_errno() == errno.ENOENT:
-            return
-        raise ArtifactUnavailable("ACL unavailable")
     try:
-        lib.acl_entries.argtypes = [c.c_void_p]
-        lib.acl_entries.restype = c.c_int
-        if lib.acl_entries(acl) != 0:
-            raise ArtifactUnavailable("ACL rejected")
-    finally:
-        lib.acl_free.argtypes = [c.c_void_p]
-        lib.acl_free(acl)
+        call = lib.acl_get_fd_np if descriptor else lib.acl_get_link_np
+        call.argtypes = [c.c_int if descriptor else c.c_char_p, c.c_int]
+        call.restype = c.c_void_p
+        c.set_errno(0)
+        acl = call(value, 0x100)  # ACL_TYPE_EXTENDED
+        if not acl:
+            # Darwin returns ENOENT for an absent extended-ACL property; the object is stat-checked.
+            if c.get_errno() == errno.ENOENT:
+                return
+            raise ArtifactUnavailable("ACL unavailable")
+        try:
+            lib.acl_valid.argtypes = [c.c_void_p]
+            lib.acl_valid.restype = c.c_int
+            if lib.acl_valid(acl) != 0:
+                raise ArtifactUnavailable("ACL unavailable")
+            lib.acl_get_entry.argtypes = [c.c_void_p, c.c_int, c.POINTER(c.c_void_p)]
+            lib.acl_get_entry.restype = c.c_int
+            entry = c.c_void_p()
+            c.set_errno(0)
+            result = lib.acl_get_entry(acl, 0, c.byref(entry))  # Darwin ACL_FIRST_ENTRY
+            if result == 0:
+                raise ArtifactUnavailable("ACL rejected")
+            # On a validated Darwin ACL, FIRST_ENTRY returns -1/EINVAL only when it is empty.
+            if result != -1 or c.get_errno() != errno.EINVAL or entry.value is not None:
+                raise ArtifactUnavailable("ACL unavailable")
+        finally:
+            lib.acl_free.argtypes = [c.c_void_p]
+            lib.acl_free(acl)
+    except AttributeError:
+        raise ArtifactUnavailable("ACL unavailable") from None
 
 
 def descriptor_path(fd):

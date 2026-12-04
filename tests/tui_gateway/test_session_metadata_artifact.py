@@ -497,7 +497,8 @@ def test_nonempty_or_unreadable_acl_is_rejected():
     from unittest.mock import Mock
     from hermes_platform.private_artifacts import ArtifactUnavailable, _no_acl
 
-    lib = SimpleNamespace(acl_get_fd_np=Mock(return_value=1), acl_entries=Mock(return_value=1), acl_free=Mock())
+    lib = SimpleNamespace(acl_get_fd_np=Mock(return_value=1), acl_valid=Mock(return_value=0),
+                          acl_get_entry=Mock(return_value=0), acl_free=Mock())
     with pytest.raises(ArtifactUnavailable):
         _no_acl(lib, 10, descriptor=True)
     lib.acl_free.assert_called_once_with(1)
@@ -609,3 +610,54 @@ def test_claim_cleanup_failure_cannot_fail_committed_producer_work(tmp_path, mon
     finally:
         monkeypatch.setattr(os, "close", close)
         db.close()
+
+
+@pytest.mark.platforms("macos")
+def test_real_extended_acl_on_result_is_static_unavailable(tmp_path, monkeypatch, caplog, capsys):
+    from tui_gateway.session_metadata_artifact import claim
+    from tui_gateway.session_metadata_artifact_reader import ArtifactReceiver
+
+    db, raw, folder = fixture_context(tmp_path, monkeypatch)
+    try:
+        receiver = ArtifactReceiver(raw, clock=lambda: 100_000, monotonic=lambda: 10)
+        with claim(receiver) as attempt:
+            captured = db._create_session_with_metadata(ID, "desktop", metadata_request=attempt.capture_request(),
+                                                        profile_name="default", cwd=raw["workspace"])
+            receipt = attempt.publish(captured)
+        assert receipt is not None
+        subprocess.run(["/bin/chmod", "+a", "everyone allow read", str(folder / "result.json")],
+                       check=True, capture_output=True, timeout=3)
+        assert receiver.receive(receipt) == {"status": "unavailable", "candidate": None}
+        output = capsys.readouterr()
+        assert output.out == output.err == ""
+        assert str(folder) not in caplog.text and ID not in caplog.text
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("fault", ["empty", "invalid_acl", "entry_error", "missing_symbol", "unexpected_return"])
+def test_acl_inspection_accepts_only_valid_darwin_empty_acl(fault):
+    import ctypes
+    import errno
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from hermes_platform.private_artifacts import ArtifactUnavailable, _no_acl
+
+    def first_entry(*args):
+        ctypes.set_errno(errno.EINVAL if fault == "empty" else errno.EIO)
+        return -1
+    lib = SimpleNamespace(acl_get_fd_np=Mock(return_value=1), acl_valid=Mock(return_value=0),
+                          acl_get_entry=Mock(side_effect=first_entry), acl_free=Mock())
+    if fault == "invalid_acl":
+        lib.acl_valid.return_value = -1
+    elif fault == "missing_symbol":
+        del lib.acl_get_entry
+    elif fault == "unexpected_return":
+        lib.acl_get_entry.side_effect = None
+        lib.acl_get_entry.return_value = 1  # A non-Darwin success convention must not look empty.
+    if fault == "empty":
+        _no_acl(lib, 10, descriptor=True)
+    else:
+        with pytest.raises(ArtifactUnavailable):
+            _no_acl(lib, 10, descriptor=True)
+    lib.acl_free.assert_called_once_with(1)

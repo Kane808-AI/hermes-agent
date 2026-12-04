@@ -461,8 +461,9 @@ class SessionSessionsMixin:
                             or _metadata_request.identity != self._db_file_identity):
                         return None
                     return capture_metadata(conn, _metadata_request)
-                except (sqlite3.Error, OSError, ValueError, TypeError, RuntimeError, OverflowError):
-                    # Export-only rejection must not reach _execute_write's ordinary rollback boundary.
+                except (ValueError, TypeError, RuntimeError, OverflowError, KeyError, AttributeError):
+                    # Only export shape/validation failures are unavailable. SQLite/OS errors and
+                    # cancellation retain _execute_write's native rollback/error path.
                     return None
         # Transcript-critical: a failed row creation aborts the turn.
         return self._execute_write(_do, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
